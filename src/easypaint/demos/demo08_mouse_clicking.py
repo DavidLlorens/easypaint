@@ -29,7 +29,7 @@ class Demo8(EasyPaint):
         self.easypaint_configure(title='Demo 8 - Using the Mouse Buttons',
                                      background='white',
                                  size=(600, 600),
-                                 coordinates=(0, 0, 599, 599))
+                                 coordinates=(0, 0, 600, 600))
         self.create_text(300, 310, "Botón izq.: dibuja círculo", 8, 'c')
         self.create_text(300, 290, "Botón der.: termina programa", 8, 'c')
 

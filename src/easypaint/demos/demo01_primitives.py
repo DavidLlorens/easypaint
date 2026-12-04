@@ -29,7 +29,7 @@ class Demo1(EasyPaint):
 
     def main(self) -> None:
         self.easypaint_configure(title='Demo 1 - Predefined Functions',
-                                     size=(501, 501),
+                                     size=(500, 500),
                                  coordinates=(0, 0, 500, 500))
         o_ids: list[int] = []
         # Dibuja matriz de puntos

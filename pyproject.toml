@@ -20,7 +20,7 @@ classifiers = [
 authors = [
     { name="David LLorens", email="dllorens@uji.es" },
 ]
-version = "1.0.11"
+version = "2.0.0"
 dependencies = []
 #dynamic = ["version"]
 
@@ -29,6 +29,9 @@ dependencies = []
 
 [tool.setuptools]
 include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.setuptools.package-data]
 easypaint = ["py.typed"]

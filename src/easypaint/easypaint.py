@@ -1,5 +1,21 @@
 """
-2026/10/15 - 1-0.11 - Quitadas dos dependencias innecesarias.
+2026/12/04 - 2.0.0 - Nuevo modelo de coordenadas continuo: (left, bottom, right, top) son los BORDES
+                      del lienzo. Las coordenadas por defecto son (0, 0, width, height) y la escala
+                      es width / (right - left). Migración desde 1.x: (0, 0, w-1, h-1) -> (0, 0, w, h)
+                      y size=(w+1, h+1) con coordinates=(0, 0, w, h) -> size=(w, h).
+                    - Las propiedades 'size' y 'coordinates' son de solo lectura; se cambian con
+                      easypaint_configure(...), que ahora es atómico (si falla no cambia nada).
+                    - easypaint_configure(...): todos los parámetros son opcionales. 'None' significa
+                      "no cambiar" (antes se reiniciaban título y fondo).
+                    - Valida 'size' y 'coordinates' (NaN, inf, tipos, mayúsculas/minúsculas en 'FIT'/'FULL').
+                    - Un tamaño mayor que la pantalla se reduce de verdad (antes se recortaba el widget).
+                    - 'FIT' conserva exactamente la proporción de las coordenadas.
+                    - Se pasan coordenadas decimales a Tk (antes se truncaban con int()).
+                    - create_point dibuja un punto de 2x2 píxeles centrado en (x, y).
+                    - save_eps lanza EasyPaintException si falla (antes devolvía 0/1).
+                    - close() hace quit() antes de destroy(); run() no lanza el mainloop si se cerró en main().
+                    - Las excepciones conservan la causa original (raise ... from).
+2026/10/15 - 1.0.11 - Quitadas dos dependencias innecesarias.
 2026/09/04 - 1.0.10 - Cambia 'tkinter.Event[tkinter.Canvas]' por 'tkinter.Event' en los métodos 
                       on_mouse_release, on_mouse_button y on_mouse_motion para evitar errores 
                       de tipado en Python 3.12.
@@ -27,15 +43,168 @@
 @licence: GNU Affero General Public License v3
 """
 
+import math
 import tkinter
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Protocol, cast
+from dataclasses import dataclass
+from numbers import Integral, Real
+from typing import Any, Callable, Protocol, Sequence, cast
 
-TVERSION = (1, 0, 11)
+TVERSION = (2, 0, 0)
 VERSION = '.'.join([str(e) for e in TVERSION])
 
 DEFAULT_CANVAS_WIDTH = 500
 DEFAULT_CANVAS_HEIGHT = 500
+WINDOW_DECORATION_HEIGHT = 70  # barra de menús, barra de título y márgenes del sistema
+WINDOW_TITLE_BAR = 32  # alto estimado de la barra de título
+WINDOW_MARGIN = 12  # espacio libre bajo la ventana al recolocarla
+
+
+# --- Geometría del lienzo (sin tkinter) --------------------------------------------------------
+#
+# Modelo: coordinates = (left, bottom, right, top) son los BORDES del lienzo.
+# Un punto de usuario (x, y) se dibuja en el píxel:
+#
+#     px = (x - left) * width  / (right - left)
+#     py = (top - y)  * height / (top - bottom)
+#
+# Así, left/top están en el píxel 0 y right/bottom en el píxel width/height.
+# Los ejes invertidos (right < left o top < bottom) no necesitan tratamiento especial.
+
+Coordinates = tuple[float, float, float, float]
+
+SIZE_ERROR = "Parameter 'size' must be a tuple of two integers greater than 0, 'FIT' or 'FULL'"
+COORDINATES_ERROR = "Parameter 'coordinates' must be a tuple of four finite numbers (left, bottom, right, top)"
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _is_positive_int(value: object) -> bool:
+    return isinstance(value, Integral) and not isinstance(value, bool) and int(value) > 0
+
+
+def check_size(size: object) -> tuple[int, int]:
+    if isinstance(size, (tuple, list)) and len(size) == 2:
+        width, height = size
+        if _is_positive_int(width) and _is_positive_int(height):
+            return int(width), int(height)
+    raise ValueError(SIZE_ERROR)
+
+
+def check_coordinates(coordinates: object) -> Coordinates:
+    if isinstance(coordinates, (tuple, list)) and len(coordinates) == 4:
+        values: list[object] = list(coordinates)
+        if not all(_is_number(v) for v in values):
+            raise ValueError(COORDINATES_ERROR)
+        left, bottom, right, top = (float(v) for v in values)  # type: ignore[arg-type]
+        if left == right:
+            raise ValueError(f"Degenerate coordinates: left and right are equal ({left}, {right})")
+        if bottom == top:
+            raise ValueError(f"Degenerate coordinates: bottom and top are equal ({bottom}, {top})")
+        return left, bottom, right, top
+    raise ValueError(COORDINATES_ERROR)
+
+
+def _fit(coordinates: Coordinates, screen: tuple[int, int]) -> tuple[int, int]:
+    """Largest size inside `screen` with the same aspect ratio as the coordinates."""
+    left, bottom, right, top = coordinates
+    ratio = abs(right - left) / abs(top - bottom)
+    width, height = screen
+    if ratio < width / height:
+        width = max(1, round(ratio * height))
+    else:
+        height = max(1, round(width / ratio))
+    return width, height
+
+
+@dataclass(frozen=True, slots=True)
+class Viewport:
+    width: int
+    height: int
+    left: float
+    bottom: float
+    right: float
+    top: float
+
+    def __post_init__(self) -> None:
+        check_size((self.width, self.height))
+        check_coordinates((self.left, self.bottom, self.right, self.top))
+
+    @classmethod
+    def resolve(cls, size: object, coordinates: object, screen: tuple[int, int]) -> 'Viewport':
+        """Build a viewport from the user's arguments.
+
+        size -- (width, height), 'FULL' (the whole screen) or 'FIT' (the largest size
+                with the aspect ratio of `coordinates`; same as 'FULL' without coordinates).
+        coordinates -- (left, bottom, right, top). Default is (0, 0, width, height).
+        A size bigger than the screen is reduced to it, and the coordinates are scaled to fit.
+
+        Raises ValueError when an argument is not valid.
+        """
+        coords = None if coordinates is None else check_coordinates(coordinates)
+        if isinstance(size, str):
+            mode = size.upper()
+            if mode == 'FULL' or (mode == 'FIT' and coords is None):
+                requested = screen
+            elif mode == 'FIT':
+                assert coords is not None
+                requested = _fit(coords, screen)
+            else:
+                raise ValueError(SIZE_ERROR)
+        else:
+            requested = check_size(size)
+        if coords is None:
+            coords = (0.0, 0.0, float(requested[0]), float(requested[1]))
+        width = min(requested[0], screen[0])
+        height = min(requested[1], screen[1])
+        return cls(width, height, *coords)
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return self.width, self.height
+
+    @property
+    def coordinates(self) -> Coordinates:
+        return self.left, self.bottom, self.right, self.top
+
+    @property
+    def scale(self) -> tuple[float, float]:
+        """Pixels per user unit on each axis."""
+        return abs(self._sx), abs(self._sy)
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return (self.right + self.left) / 2, (self.top + self.bottom) / 2
+
+    @property
+    def _sx(self) -> float:
+        return self.width / (self.right - self.left)
+
+    @property
+    def _sy(self) -> float:
+        return self.height / (self.top - self.bottom)
+
+    def to_pixels(self, x: float, y: float) -> tuple[float, float]:
+        return (x - self.left) * self._sx, (self.top - y) * self._sy
+
+    def to_pixels_flat(self, coords: Sequence[float]) -> list[float]:
+        """Convert x0, y0, x1, y1, ... to pixel coordinates."""
+        if len(coords) % 2:
+            raise ValueError("Odd number of coordinates")
+        if not all(_is_number(c) for c in coords):
+            raise ValueError("Coordinates must be finite numbers")
+        sx, sy = self._sx, self._sy
+        return [(c - self.left) * sx if i % 2 == 0 else (self.top - c) * sy
+                for i, c in enumerate(coords)]
+
+    def delta_to_pixels(self, dx: float, dy: float) -> tuple[float, float]:
+        return dx * self._sx, -dy * self._sy
+
+    def to_user(self, px: float, py: float) -> tuple[float, float]:
+        return self.left + px / self._sx, self.top - py / self._sy
+
 
 
 class _PostscriptCanvas(Protocol):
@@ -54,22 +223,19 @@ class EasyPaintException(Exception):
 
 
 class EasyPaint(ABC):
-    __slots__ = ('_title', '_background', '_root', '_canvas',
-                 '_width', '_height', '_xscale', '_yscale',
-                 '_left', '_right', '_top', '_bottom', '_screensize', 'closing')
+    """Window with a canvas.
+
+    Drawing methods (create_*) raise EasyPaintException once the window is closing;
+    the rest of the public methods do nothing in that case.
+    """
+
+    __slots__ = ('_title', '_background', '_root', '_canvas', '_viewport', '_screensize', 'closing')
 
     _title: str
     _background: str
     _root: tkinter.Tk
     _canvas: tkinter.Canvas
-    _width: int
-    _height: int
-    _xscale: float
-    _yscale: float
-    _left: float
-    _right: float
-    _top: float
-    _bottom: float
+    _viewport: Viewport
     _screensize: tuple[int, int]
     closing: bool
 
@@ -79,33 +245,9 @@ class EasyPaint(ABC):
 
     @title.setter
     def title(self, value: str) -> None:
+        if self.closing: return
         self._title = value
-        self._root.title(self._title)
-
-    @property
-    def size(self) -> tuple[int, int]:
-        return self._width, self._height
-
-    @size.setter
-    def size(self, value: tuple[int, int] | str):
-        self.erase()
-
-        self._width, self._height = self._calc_size(value)
-        self._set_scale()
-
-        self._canvas.configure(width=min(self._width, self._screensize[0]),
-                               height=min(self._height, self._screensize[1]))
-        
-    @property
-    def coordinates(self) -> tuple[float, float, float, float]:
-        return self._left, self._bottom, self._right, self._top
-
-    @coordinates.setter
-    def coordinates(self, value: tuple[float, float, float, float]):
-        self.erase()
-
-        self._left, self._bottom, self._right, self._top = value
-        self._set_scale()
+        self._root.title(value)
 
     @property
     def background(self) -> str:
@@ -113,44 +255,56 @@ class EasyPaint(ABC):
 
     @background.setter
     def background(self, value: str) -> None:
-        self._background = value
-        self._canvas.configure(background=value)
+        self.easypaint_configure(background=value)
+
+    @property
+    def size(self) -> tuple[int, int]:
+        """Canvas size in pixels (read-only; use easypaint_configure to change it)."""
+        return self._viewport.size
+
+    @property
+    def coordinates(self) -> tuple[float, float, float, float]:
+        """(left, bottom, right, top) (read-only; use easypaint_configure to change it)."""
+        return self._viewport.coordinates
 
     @property
     def left(self) -> float:
-        return self._left
+        return self._viewport.left
 
     @property
     def right(self) -> float:
-        return self._right
+        return self._viewport.right
 
     @property
     def top(self) -> float:
-        return self._top
+        return self._viewport.top
 
     @property
     def bottom(self) -> float:
-        return self._bottom
+        return self._viewport.bottom
 
     @property
     def scale(self) -> tuple[float, float]:
-        return self._xscale, self._yscale
+        """Pixels per coordinate unit in x and y."""
+        return self._viewport.scale
 
     @property
     def center(self) -> tuple[float, float]:
-        return (self._right + self._left) / 2, (self._top + self._bottom) / 2
+        return self._viewport.center
 
     def __init__(self) -> None:
         self.closing = False
-
         self._background = 'white'
 
-        self._width, self._height = DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT
-        self._left, self._bottom, self._right, self._top = 0, 0, self._width - 1, self._height - 1
-        self._set_scale()
-
         self._root = tkinter.Tk()
-        self._screensize = self._root.maxsize()
+        # maxsize() puede abarcar varios monitores, y su alto cambia tras abrir la primera ventana:
+        # el ancho se limita a la pantalla principal y al alto se le resta el espacio del sistema
+        # (barra de menús, barra de título, dock/barra de tareas). Si la ventana no cabe, el sistema
+        # puede dejarla en 200x200 o sacarla de la pantalla.
+        max_w, _ = self._root.maxsize()
+        self._screensize = (min(max_w, self._root.winfo_screenwidth()),
+                            self._root.winfo_screenheight() - WINDOW_DECORATION_HEIGHT)
+        self._viewport = Viewport.resolve((DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT), None, self._screensize)
         self.title = 'EasyPaint'
         self._root.resizable(width=False, height=False)
         self._root.protocol("WM_DELETE_WINDOW", self.close)
@@ -158,145 +312,124 @@ class EasyPaint(ABC):
         self._root.bind('<KeyRelease>', lambda e: self.on_key_release(e.keysym))
 
         self._canvas = tkinter.Canvas(self._root, borderwidth=0, highlightthickness=0,
-                                      height=self._height, width=self._width, background=self._background)
+                                      height=self._viewport.height, width=self._viewport.width,
+                                      background=self._background)
         self._canvas.pack(padx=0, pady=0)
         self._canvas.bind('<Button>', self._on_mouse_button)
         self._canvas.bind('<ButtonRelease>', self._on_mouse_release)
         self._canvas.bind('<B1-Motion>', lambda e: self._on_mouse_motion(1, e))
         self._canvas.bind('<B2-Motion>', lambda e: self._on_mouse_motion(2, e))
         self._canvas.bind('<B3-Motion>', lambda e: self._on_mouse_motion(3, e))
-        self._canvas.bind('<Leave>', self.on_mouse_leave)
+        self._canvas.bind('<Leave>', self._on_mouse_leave)
 
-    def easypaint_configure(self, size: tuple[int, int] | str = 'FIT',
+    def easypaint_configure(self, size: tuple[int, int] | str | None = None,
                             coordinates: tuple[float, float, float, float] | None = None,
-                            title: str = 'EasyPaint',
-                            background: str = 'white') -> None:
-        """Configure the window
+                            title: str | None = None,
+                            background: str | None = None) -> None:
+        """Configure the window. Every argument is optional; None means "do not change".
+
+        The change is atomic: if an argument is not valid, nothing is modified.
+        Changing the size or the coordinates erases the canvas.
 
         Arguments:
-            size -- 'FIT'   : max available size keeping aspect ratio (see param 'coordinates')
-                    'FULL'  : max available size
-                    (width, height)
+            size -- (width, height) in pixels, or
+                    'FULL' : max available size, or
+                    'FIT'  : max available size keeping the aspect ratio of 'coordinates'
+                             (same as 'FULL' when 'coordinates' is None).
+                    When omitted, the current size is kept. A size bigger than the screen
+                    is reduced to it.
 
-                When coordinates is None, 'FIT' uses the same fallback as 'FULL'.
+            coordinates -- (left, bottom, right, top): the coordinates of the edges of the canvas.
+                    When omitted but 'size' is given, it is (0, 0, width, height).
+                    When both are omitted, the current coordinates are kept.
 
-            coordinates -- (left, bottom, right, top). Default is (0, 0, width-1, height-1)
+            title -- window title
 
-            title -- window title. Default is 'EasyPaint'
-
-            background -- color name. Default is 'white'
+            background -- color name
         """
-        
-        if self.closing: 
+        if self.closing:
             return
 
-        self.erase()
+        viewport: Viewport | None = None
+        if size is not None or coordinates is not None:
+            try:
+                viewport = Viewport.resolve(self._viewport.size if size is None else size,
+                                            coordinates, self._screensize)
+            except ValueError as e:
+                raise EasyPaintException(f"easypaint_configure: {e}") from e
 
-        self.title = title
+        options: dict[str, Any] = {}
+        if viewport is not None:
+            options.update(width=viewport.width, height=viewport.height)
+        if background is not None:
+            options['background'] = background
+        if options:
+            try:
+                self._canvas.configure(**options)
+            except tkinter.TclError as e:
+                raise EasyPaintException(f"easypaint_configure: {e}") from e
 
-        self._background = background
-        
-        if coordinates is None:
-            if isinstance(size, tuple):
-                ww, hh = size
-            else:
-                ww, hh = self._screensize
-            self._left, self._bottom, self._right, self._top = 0, 0, ww - 1, hh - 1
-        else:
-            self._left, self._bottom, self._right, self._top = coordinates
-        self._width, self._height = self._calc_size(size)
-        self._set_scale()
-
-        self._canvas.configure(width=min(self._width, self._screensize[0]),
-                               height=min(self._height, self._screensize[1]),
-                               background=self._background)
+        if background is not None:
+            self._background = background
+        if viewport is not None:
+            self._viewport = viewport
+            self.erase()
+            self._keep_window_on_screen()
+        if title is not None:
+            self.title = title
 
     # PRIVATE METHODS ----------------------------------------------------------------
 
-    def _calc_size(self, value: object) -> tuple[int, int]:
-        msg = "easypaint_configure: Parameter 'size' must be a tuple of two integers greater than 0 or 'FIT' or 'FULL'"
-        if isinstance(value, str):
-            if value == 'FULL':
-                size_t = self._screensize
-            elif value == 'FIT':
-                l, b, r, t = self.coordinates
-                ar = abs(r - l)/abs(t - b)
-
-                size_t = self._screensize
-                ar2 = size_t[0]/size_t[1]
-                if ar < ar2:
-                    size_t = int(ar*size_t[1]), size_t[1]
-                elif ar > ar2:
-                    size_t = size_t[0], int(size_t[0]/ar)
-            else:
-                raise EasyPaintException(msg)
-        elif isinstance(value, tuple):
-            size_pair = cast(tuple[Any, Any], value)
-            if (
-                len(size_pair) == 2
-                and isinstance(size_pair[0], int)
-                and isinstance(size_pair[1], int)
-                and size_pair[0] > 0
-                and size_pair[1] > 0
-            ):
-                size_t = cast(tuple[int, int], size_pair)
-            else:
-                raise EasyPaintException(msg)
-        else:
-            raise EasyPaintException(msg)    
-        return size_t
-    
-    def _set_scale(self) -> None:
-        ww = self._right - self._left
-        if ww == 0:
-            raise EasyPaintException(
-                f"Degenerate coordinates: left and right are equal ({self._left}, {self._right})"
-            )
-        iw = 1 if ww >= 0 else -1
-        self._xscale = self._width / float(ww + iw)
-        hh = self._top - self._bottom
-        if hh == 0:
-            raise EasyPaintException(
-                f"Degenerate coordinates: bottom and top are equal ({self._bottom}, {self._top})"
-            )
-        ih = 1 if hh >= 0 else -1
-        self._yscale = self._height / float(hh + ih)
+    def _keep_window_on_screen(self) -> None:
+        """Moves the window, if needed, so that a window that has grown does not go off the screen."""
+        root = self._root
+        title_bar = max(root.winfo_rooty() - root.winfo_y(), WINDOW_TITLE_BAR)
+        x = max(0, min(root.winfo_x(), root.winfo_screenwidth() - self._viewport.width))
+        y = max(0, min(root.winfo_y(),
+                       root.winfo_screenheight() - self._viewport.height - title_bar - WINDOW_MARGIN))
+        if (x, y) != (root.winfo_x(), root.winfo_y()):
+            root.geometry(f'+{x}+{y}')
 
     def _canvas_postscript(self) -> str:
-        return cast(_PostscriptCanvas, self._canvas).postscript(height=self._height, width=self._width,
+        return cast(_PostscriptCanvas, self._canvas).postscript(height=self._viewport.height,
+                                                                width=self._viewport.width,
                                                                 pagewidth='20.0c')
 
     def _canvas_move(self, tag: str | int, x: float, y: float) -> None:
         cast(_MovableCanvas, self._canvas).move(tag, x, y)
 
-    def _transform(self, x: float, y: float) -> tuple[int, int]:
-        xb = int((x - self._left) * self._xscale)
-        yb = int((self._top - y) * self._yscale)
-        return xb, yb
-
-    def _transform_x(self, x: float) -> int:
-        return int((x - self._left) * self._xscale)
-
-    def _transform_y(self, y: float) -> int:
-        return int((self._top - y) * self._yscale)
+    def _draw(self, kind: str, coords: Sequence[float], **args: Any) -> int:
+        """Create a canvas item of the given kind from coordinates in user units."""
+        name = f'create_{kind}'
+        if self.closing:
+            raise EasyPaintException(f"Cannot {name}: EasyPaint is closing")
+        try:
+            pixels = self._viewport.to_pixels_flat(coords)
+        except (TypeError, ValueError) as e:
+            raise EasyPaintException(f"Wrong coordinates in {name}: {tuple(coords)}") from e
+        try:
+            return getattr(self._canvas, name)(*pixels, **args)
+        except tkinter.TclError as e:
+            raise EasyPaintException(f"{name}: {e}") from e
 
     def _on_mouse_release(self, event: tkinter.Event) -> None:
         if self.closing: return
-        x = event.x / self._xscale + self._left
-        y = self._top - event.y / self._yscale
+        x, y = self._viewport.to_user(event.x, event.y)
         self.on_mouse_release(event.num, x, y)
 
     def _on_mouse_button(self, event: tkinter.Event) -> None:
         if self.closing: return
-        x = event.x / self._xscale + self._left
-        y = self._top - event.y / self._yscale
+        x, y = self._viewport.to_user(event.x, event.y)
         self.on_mouse_button(event.num, x, y)
 
     def _on_mouse_motion(self, button: int, event: tkinter.Event) -> None:
         if self.closing: return
-        x = event.x / self._xscale + self._left
-        y = self._top - event.y / self._yscale
+        x, y = self._viewport.to_user(event.x, event.y)
         self.on_mouse_motion(button, x, y)
+
+    def _on_mouse_leave(self, event: tkinter.Event) -> None:
+        if self.closing: return
+        self.on_mouse_leave(event)
 
     # -----------------------------------------------------------------
 
@@ -332,9 +465,9 @@ class EasyPaint(ABC):
         """Draws a rectangle
 
         Arguments:
-            x1, y1 -- lower left point coordinates
+            x1, y1 -- one corner coordinates
 
-            x2, y2 -- upper right point coordinates
+            x2, y2 -- opposite corner coordinates
 
             color -- color name (default is 'black')
 
@@ -343,34 +476,18 @@ class EasyPaint(ABC):
         Returns:
             Canvas item identifier.
         """
-        if self.closing:
-            raise EasyPaintException("Cannot create rectangle: EasyPaint is closing")
-        fn = 'create_rectangle' if fill is None else 'create_filled_rectangle'
-        args['outline'] = color[:]
-        if fill is not None: args['fill'] = fill[:]
-        try:
-            x1b, y1b = self._transform(x1, y1)
-            x2b, y2b = self._transform(x2, y2)
-            if x2b < x1b:
-                x1b, x2b = x2b, x1b
-            if y2b < y1b:
-                y1b, y2b = y2b, y1b
-        except Exception as _e:
-            raise EasyPaintException(f"Wrong coordinates in {fn}: {(x1, y1, x2, y2)}")
-
-        try:
-            return self._canvas.create_rectangle(*(x1b, y1b, x2b, y2b), **args)
-        except Exception as _e:
-            raise EasyPaintException(f"{fn}")
+        args['outline'] = color
+        if fill is not None: args['fill'] = fill
+        return self._draw('rectangle', (x1, y1, x2, y2), **args)
 
     def create_filled_rectangle(self, x1: float, y1: float, x2: float, y2: float, color: str = 'black',
                                 fill: str | None = None, **args: Any) -> int:
         """Draws a filled rectangle.
 
         Arguments:
-            x1, y1 -- lower left point coordinates
+            x1, y1 -- one corner coordinates
 
-            x2, y2 -- upper right point coordinates
+            x2, y2 -- opposite corner coordinates
 
             color -- color name (default is 'black')
 
@@ -379,14 +496,12 @@ class EasyPaint(ABC):
         Returns:
             Canvas item identifier.
         """
-        if self.closing: 
-            raise EasyPaintException("Cannot create filled rectangle: EasyPaint is closing")
         if fill is None: fill = color
         return self.create_rectangle(x1, y1, x2, y2, color, fill, **args)
 
     def create_circle(self, x: float, y: float, radius: float, color: str = 'black',
                       fill: str | None = None, **args: Any) -> int:
-        """Draws a circle.
+        """Draws a circle (an ellipse if the x and y scales are different).
 
         Arguments:
             x, y -- point coordinates
@@ -400,20 +515,9 @@ class EasyPaint(ABC):
         Returns:
             Canvas item identifier.
         """
-        if self.closing: 
-            raise EasyPaintException("Cannot create circle: EasyPaint is closing")
-        fn = 'create_circle' if fill is None else 'create_filled_circle'
-        args['outline'] = color[:]
-        if fill is not None: args['fill'] = fill[:]
-        try:
-            x1b, y1b = self._transform(x - radius, y - radius)
-            x2b, y2b = self._transform(x + radius, y + radius)
-        except Exception as _e:
-            raise EasyPaintException(f"Wrong coordinates in {fn}: {(x, y)}")
-        try:
-            return self._canvas.create_oval(*(x1b, y1b, x2b, y2b), **args)
-        except Exception as _e:
-            raise EasyPaintException(f"{fn}")
+        args['outline'] = color
+        if fill is not None: args['fill'] = fill
+        return self._draw('oval', (x - radius, y - radius, x + radius, y + radius), **args)
 
     def create_filled_circle(self, x: float, y: float, radius: float, color: str = 'black',
                              fill: str | None = None, **args: Any) -> int:
@@ -431,8 +535,6 @@ class EasyPaint(ABC):
         Returns:
             Canvas item identifier.
         """
-        if self.closing: 
-            raise EasyPaintException("Cannot create filled circle: EasyPaint is closing")
         if fill is None: fill = color
         return self.create_circle(x, y, radius, color, fill, **args)
 
@@ -450,18 +552,9 @@ class EasyPaint(ABC):
         Returns:
             Canvas item identifier.
         """
-        if self.closing: 
-            raise EasyPaintException("Cannot create polygon: EasyPaint is closing")
         args['fill'] = '' if fill is None else fill
         args['outline'] = color
-        try:
-            params2 = [self._transform_x(e) if i % 2 == 0 else self._transform_y(e) for i, e in enumerate(params)]
-        except Exception as _e:
-            raise EasyPaintException(f"Wrong coordinates in create_polygon: {params}")
-        try:
-            return self._canvas.create_polygon(*params2, **args)
-        except Exception as e:
-            raise EasyPaintException(f"create_polygon: {e}")
+        return self._draw('polygon', params, **args)
 
     def create_filled_polygon(self, *params: float, color: str = 'black', fill: str | None = None,
                               **args: Any) -> int:
@@ -477,15 +570,12 @@ class EasyPaint(ABC):
         Returns:
             Canvas item identifier.
         """
-        
-        if self.closing: 
-            raise EasyPaintException("Cannot create filled polygon: EasyPaint is closing")
         if fill is None:
             fill = color
         return self.create_polygon(*params, color=color, fill=fill, **args)
 
     def create_point(self, x: float, y: float, color: str = 'black', **args: Any) -> int:
-        """Draws a point.
+        """Draws a point (2x2 pixels centered on the position).
 
         Arguments:
             x, y -- point coordinates
@@ -495,19 +585,18 @@ class EasyPaint(ABC):
         Returns:
             Canvas item identifier.
         """
-        if self.closing: 
-            raise EasyPaintException("Cannot create point: EasyPaint is closing")
-        args['fill'] = color[:]
-        args['width'] = 2
+        if self.closing:
+            raise EasyPaintException("Cannot create_point: EasyPaint is closing")
         try:
-            x1b, y1b = self._transform(x, y)
-            x2b = x1b + 2
-        except Exception as _e:
-            raise EasyPaintException(f"Wrong coordinates in create_point: {(x, y)}")
+            xb, yb = self._viewport.to_pixels(x, y)
+        except (TypeError, ValueError) as e:
+            raise EasyPaintException(f"Wrong coordinates in create_point: {(x, y)}") from e
+        args['fill'] = color
+        args['outline'] = color
         try:
-            return self._canvas.create_line(*(x1b, y1b, x2b, y1b), **args)
-        except Exception as _e:
-            raise EasyPaintException("create_point")
+            return self._canvas.create_rectangle(xb - 1, yb - 1, xb + 1, yb + 1, **args)
+        except tkinter.TclError as e:
+            raise EasyPaintException(f"create_point: {e}") from e
 
     def create_line(self, x1: float, y1: float, x2: float, y2: float, color: str = 'black',
                     **args: Any) -> int:
@@ -521,19 +610,8 @@ class EasyPaint(ABC):
         Returns:
             Canvas item identifier.
         """
-        if self.closing: 
-            raise EasyPaintException("Cannot create line: EasyPaint is closing")
         args['fill'] = color
-        try:
-            x1b, y1b = self._transform(x1, y1)
-            x2b, y2b = self._transform(x2, y2)
-        except Exception as _e:
-            raise EasyPaintException(f"Wrong coordinates in create_line: {(x1, y1, x2, y2)}")
-        try:
-            # id = self.canvas.create_line(x1b, y1b, x2b, y2b, args.copy())
-            return self._canvas.create_line(*(x1b, y1b, x2b, y2b), **args)
-        except Exception as _e:
-            raise EasyPaintException("create_line")
+        return self._draw('line', (x1, y1, x2, y2), **args)
 
     def create_text(self, x: float, y: float, text: str, font_size: int = 10,
                     anchor: str = 'center', color: str = 'black', justify: str = "left",
@@ -556,22 +634,12 @@ class EasyPaint(ABC):
         Returns:
             Canvas item identifier.
         """
-        if self.closing: 
-            raise EasyPaintException("Cannot create text: EasyPaint is closing")
         args['text'] = text
         args['anchor'] = anchor.lower()
         args['fill'] = color
         args['justify'] = justify
         args['font'] = ('courier', int(font_size * 1.15 + 2), 'bold')
-        try:
-            xb, yb = self._transform(x, y)
-        except Exception as _e:
-            raise EasyPaintException(f"Wrong coordinates in create_text: {(x, y)}")
-        try:
-            # return self.canvas.create_text(xb, yb, args)
-            return self._canvas.create_text(*(xb, yb), **args)
-        except Exception as _e:
-            raise EasyPaintException("create_text")
+        return self._draw('text', (x, y), **args)
 
     def erase(self, *param: str | int) -> None:
         """Remove one or more canvas items from the canvas.
@@ -584,64 +652,52 @@ class EasyPaint(ABC):
                 erase(tag_or_id) -- remove a single item
         """
         if self.closing: return
-        if len(param) == 0:  # Delete all elements
-            try:
-                for elem in self._canvas.find_all():
-                    self._canvas.delete(elem)
-            except tkinter.TclError:
-                pass
-        else:  # Delete single or multiple elements
-            try:
-                self._canvas.delete(*param)
-            except Exception as _e:
-                raise EasyPaintException(f"Wrong id in erase: {param}")
+        try:
+            self._canvas.delete(*(param or ('all',)))
+        except tkinter.TclError as e:
+            raise EasyPaintException(f"Wrong id in erase: {param}") from e
 
-    def save_eps(self, nombre: str) -> int:
+    def save_eps(self, nombre: str) -> None:
         """Write the current canvas contents to a PostScript file.
 
-        Returns 1 on success and 0 on failure.
+        Raises EasyPaintException if the file cannot be written.
         """
-        if self.closing: 
+        if self.closing:
             raise EasyPaintException("Cannot save EPS: EasyPaint is closing")
         data = self._canvas_postscript()
         try:
-            f = open(nombre, 'w')
-            try:
+            with open(nombre, 'w', encoding='utf-8') as f:
                 f.write(data)
-            finally:
-                f.close()
-            res = 1
-        except Exception as _e:
-            res = 0
-        return res
+        except OSError as e:
+            raise EasyPaintException(f"save_eps: {e}") from e
 
     def move(self, tag: str | int, x: float, y: float) -> None:
-        """Move an item or tag by the given delta.
+        """Move an item or tag by the given delta (in coordinate units).
         """
         if self.closing: return
         try:
-            xb = x * self._xscale
-            yb = -y * self._yscale
-        except Exception as _e:
-            raise EasyPaintException(f"Wrong coordinates in move: x={x}, y={y}")
+            xb, yb = self._viewport.delta_to_pixels(x, y)
+        except TypeError as e:
+            raise EasyPaintException(f"Wrong coordinates in move: x={x}, y={y}") from e
         try:
             self._canvas_move(tag, xb, yb)
-        except Exception as _e:
-            raise EasyPaintException("move")
+        except tkinter.TclError as e:
+            raise EasyPaintException(f"move: {e}") from e
 
     def close(self) -> None:
         """Terminates the program
         """
         if self.closing: return
         self.closing = True
-        self._root.destroy()
         self._root.quit()
+        self._root.destroy()
 
     def run(self) -> None:
         """ Launch the mainloop
         """
         if self.closing: return
         self.main()
+        if self.closing: return
         self._root.mainloop()
 
     def after(self, time: int, f: Callable[[], None]) -> None:
@@ -686,7 +742,7 @@ if __name__ == "__main__":
             height = 300
             size = (width, height)  # (width, height) or 'FIT' or 'FULL'
 
-            self.easypaint_configure(size=size, 
+            self.easypaint_configure(size=size,
                                      coordinates=(0, height, width, 0))
             self.create_filled_rectangle(10, 10, width - 10, height - 10, "black", "white")
             x, y = self.center

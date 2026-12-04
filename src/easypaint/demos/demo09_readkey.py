@@ -30,7 +30,7 @@ class Demo9(EasyPaint):
     def main(self) -> None:
         self.easypaint_configure(title='Demo 9 - Read Key',
                                      background='white',
-                                 size=(401, 201),
+                                 size=(400, 200),
                                  coordinates=(0, 0, 400, 200))
         self.create_text(200, 0, "Press any key. 'Escape' to exit.", 10, 's')
 

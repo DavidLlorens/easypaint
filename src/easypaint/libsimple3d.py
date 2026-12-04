@@ -17,13 +17,16 @@ Created on 22/10/2021
 from __future__ import annotations
 
 import copy
-import types
 from math import cos, sin, atan2, sqrt
 from dataclasses import dataclass
 from typing import Callable, overload
 
 epsilon = 0.000001
 epsilon1 = 1 + epsilon
+
+def _sign(v: float) -> int:
+    return (v > 0) - (v < 0)
+
 
 OCULTAR_NO = 0
 OCULTAR_SI = 1
@@ -60,7 +63,7 @@ class Escena3D:
             obj.transforma3d(m)
 
     def puntoVista(self, pv: Punto3D, ppd: int | None = None) -> None:
-        if ppd != None: self.ppd = ppd
+        if ppd is not None: self.ppd = ppd
         x, y, z = pv.x, pv.y, pv.z
         m = Matriz3D()
         m.traslacion(-x, -y, -z)
@@ -71,7 +74,7 @@ class Escena3D:
         self.transforma3d(m)
 
     def puntoVistaObj(self, pv: Punto3D, obj: Objeto3D, ppd: int | None = None) -> None:
-        if ppd != None: self.ppd = ppd
+        if ppd is not None: self.ppd = ppd
         x, y, z = pv.x, pv.y, pv.z
         m = Matriz3D()
         m.traslacion(-x, -y, -z)
@@ -115,7 +118,7 @@ class Escena3D:
                     pp1, pp2 = milinea
                     p1 = obj.puntos3dT[pp1]
                     p2 = obj.puntos3dT[pp2]
-                    if not (p1.visible and p2.visible): continue
+                    if not (p1.visible and p2.visible) or p1.detras or p2.detras: continue
                     seg = self._oculta(p1, p2, milinea, obj)
                     self.lin.extend(seg)
         elif self.ocultar == OCULTAR_CARAS_TRASERAS:
@@ -128,11 +131,11 @@ class Escena3D:
                     no += 1
                 obj.averiguarCarasVisibles(self.verb)
                 obj.proyectarSiVisible(self.ppd, self.dist)
+            no = 1
             for obj in self.o:
                 if verb:
                     print("verb: Objeto %d de %d" % (no, a))
                     no += 1
-                # obj.proyectar(self.ppd,self.dist)
                 lineas = obj.lineasR[1:]
                 nl = 0
                 old = -1
@@ -143,12 +146,11 @@ class Escena3D:
                             print("verb:     líneas %d%%" % (new))
                         old = new
                         nl += 1
-                    try:
-                        x1, y1 = obj.puntos3dT[pp1].proy
-                        x2, y2 = obj.puntos3dT[pp2].proy
-                        self.lin.append((x1, y1, x2, y2, obj.color))
-                    except:
-                        pass
+                    p1 = obj.puntos3dT[pp1]
+                    p2 = obj.puntos3dT[pp2]
+                    # solo se proyectan los puntos de caras visibles; el resto tiene 'proy' sin calcular
+                    if p1.visible and p2.visible and not (p1.detras or p2.detras):
+                        self.lin.append((*p1.proy, *p2.proy, obj.color))
         else:
             no = 1
             for obj in self.o:
@@ -166,9 +168,10 @@ class Escena3D:
                             print("verb:     líneas %d%%" % (new))
                         old = new
                         nl += 1
-                    x1, y1 = obj.puntos3dT[pp1].proy
-                    x2, y2 = obj.puntos3dT[pp2].proy
-                    self.lin.append((x1, y1, x2, y2, obj.color))
+                    p1 = obj.puntos3dT[pp1]
+                    p2 = obj.puntos3dT[pp2]
+                    if not (p1.detras or p2.detras):
+                        self.lin.append((*p1.proy, *p2.proy, obj.color))
         return self.lin
 
     def _oculta(self, p1: Punto3D, p2: Punto3D, mi_linea: tuple[int, int], mi_obj: Objeto3D) -> list[tuple[float, float, float, float, str]]:
@@ -194,69 +197,39 @@ class Escena3D:
                 # Posibilidad A)
                 xx1, yy1 = obj.puntos3dT[c[0]].proy
                 fval = (yy1 - y1) * xd - (xx1 - x1) * yd
-                if fval > 0:
-                    fval = 1
-                elif fval < 0:
-                    fval = -1
-                else:
-                    fval = 0
+                fval = _sign(fval)
                 if fval != 0:
                     ok = 1
                     for p in cc[1:]:
                         xx1, yy1 = obj.puntos3dT[p].proy
                         fval2 = (yy1 - y1) * xd - (xx1 - x1) * yd
-                        if fval2 > 0:
-                            fval2 = 1
-                        elif fval2 < 0:
-                            fval2 = -1
-                        else:
-                            fval2 = 0
+                        fval2 = _sign(fval2)
                         if fval - fval2 != 0:
                             ok = 0
                             break
                     if ok: continue
                 # Posibilidad B)
                 gval = (y2 - y1) * yd + (x2 - x1) * xd
-                if gval > 0:
-                    gval = 1
-                elif gval < 0:
-                    gval = -1
-                else:
-                    gval = 0
+                gval = _sign(gval)
                 if gval != 0:
                     ok = 1
                     for p in cc:
                         xx1, yy1 = obj.puntos3dT[p].proy
                         gval2 = (yy1 - y1) * yd + (xx1 - x1) * xd
-                        if gval2 > 0:
-                            gval2 = 1
-                        elif gval2 < 0:
-                            gval2 = -1
-                        else:
-                            gval2 = 0
+                        gval2 = _sign(gval2)
                         if abs(gval - gval2) < 1.1:
                             ok = 0
                             break
                     if ok: continue
                 # Posibilidad C)
                 hval = (y1 - y2) * yd + (x1 - x2) * xd
-                if hval > 0:
-                    hval = 1
-                elif hval < 0:
-                    hval = -1
-                else:
-                    hval = 0
+                hval = _sign(hval)
                 if hval != 0:
                     ok = 1
                     for p in cc:
                         xx1, yy1 = obj.puntos3dT[p].proy
                         hval2 = (yy1 - y2) * yd + (xx1 - x2) * xd
-                        if hval2 > 0:
-                            hval2 = 1
-                        elif hval2 < 0:
-                            hval2 = -1
-                        else:
-                            hval2 = 0
+                        hval2 = _sign(hval2)
                         if abs(hval - hval2) < 1.1:
                             ok = 0
                             break
@@ -302,6 +275,7 @@ class Escena3D:
                 denom = self.ppd * (p2.x - p1.x) - xmid * (p2.z - p1.z)
                 if abs(denom) < epsilon:
                     denom = self.ppd * (p2.y - p1.y) - ymid * (p2.z - p1.z)
+                    if abs(denom) < epsilon: continue  # línea sobre el rayo de visión: no se puede decidir
                     phi = (ymid * (p1.z + self.dist) - self.ppd * p1.y) / denom
                 else:
                     phi = (xmid * (p1.z + self.dist) - self.ppd * p1.x) / denom
@@ -319,25 +293,15 @@ class Escena3D:
                 dz3 = p3b.z - p2b.z
                 dy3 = p3b.y - p2b.y
                 dx3 = p3b.x - p2b.x
-                a = dy1 * dz3 - dy3 * dz1
-                b = dz1 * dx3 - dz3 * dx1
-                c = dx1 * dy3 - dx3 * dy1
-                d = a * p1b.x + b * p1b.y + c * p1b.z
-                f1 = a * xhat + b * yhat + c * zhat - d
+                pa = dy1 * dz3 - dy3 * dz1
+                pb = dz1 * dx3 - dz3 * dx1
+                pc = dx1 * dy3 - dx3 * dy1
+                pd = pa * p1b.x + pb * p1b.y + pc * p1b.z
+                f1 = pa * xhat + pb * yhat + pc * zhat - pd
                 if abs(f1) < epsilon: continue
-                if f1 > 0:
-                    f1 = 1
-                elif f1 < 0:
-                    f1 = -1
-                else:
-                    f1 = 0
-                f2 = -self.dist * c - d
-                if f2 > 0:
-                    f2 = 1
-                elif f2 < 0:
-                    f2 = -1
-                else:
-                    f2 = 0
+                f1 = _sign(f1)
+                f2 = -self.dist * pc - pd
+                f2 = _sign(f2)
                 if abs(f1 - f2) <= 1.0: continue
                 # parte de la linea está oculta
                 lrm = len(rm)
@@ -395,10 +359,16 @@ class Objeto3D:
         self.lineas: dict[tuple[int, int], int] = copy.deepcopy(lineas) if lineas is not None else {}
         self.lineasR: list[tuple[int, int]] = copy.deepcopy(lineasR) if lineasR is not None else [(0, 0)]
         self.lin: list[tuple[float, float, float, float, str]] = []
-        self.numLin: int = 1  # tiene 1 de mas
+        self.numLin: int = len(self.lineasR)  # tiene 1 de mas
         self.color: str = color
         if not self.carasP or not self.lineas or self.lineasR == [(0, 0)]:
-            for c in self.caras: self.nuevaCara(c)
+            # nuevaCara reconstruye self.caras: se recorre una copia de la lista original
+            caras_iniciales, self.caras = self.caras, []
+            self.carasP = []
+            self.lineas = {}
+            self.lineasR = [(0, 0)]
+            self.numLin = 1
+            for c in caras_iniciales: self.nuevaCara(c)
 
     def setup(self) -> None:
         self.puntos3d = copy.deepcopy(self.puntos3dT)
@@ -413,15 +383,14 @@ class Objeto3D:
         aux = lInd[1:] + [lInd[0]]
         pOld = lInd[0]
         for p in aux:
-            try:
+            if (pOld, p) in self.lineas:
                 lin = self.lineas[(pOld, p)]
-            except:
-                try:
-                    lin = -self.lineas[(p, pOld)]
-                except:
-                    self.lineas[(pOld, p)] = lin = self.numLin
-                    self.lineasR.append((pOld, p))
-                    self.numLin += 1
+            elif (p, pOld) in self.lineas:
+                lin = -self.lineas[(p, pOld)]
+            else:
+                self.lineas[(pOld, p)] = lin = self.numLin
+                self.lineasR.append((pOld, p))
+                self.numLin += 1
             cara.append(lin)
             pOld = p
         self.caras.append(cara)
@@ -434,16 +403,31 @@ class Objeto3D:
         # for i in range(len(self.puntos3d)):
         #    self.puntos3dT[i] = m*self.puntos3d[i]
 
-    def proyectar(self, ppd: float, dist: float = 0.0) -> None:
-        for p3d in self.puntos3dT:
-            dd = ppd / (p3d.z + dist)
+    @staticmethod
+    def _proyectarPunto(p3d: Punto3D, ppd: float, dist: float) -> None:
+        """Proyecta un punto. Si está en el plano del observador (z + dist == 0)
+        no se puede proyectar: se marca con 'detras' y las líneas que lo usan no se dibujan.
+        (El convenio de la librería deja los objetos con z < 0 tras puntoVista.)"""
+        profundidad = p3d.z + dist
+        p3d.detras = abs(profundidad) <= epsilon
+        if p3d.detras:
+            p3d.proy = (0.0, 0.0)
+        else:
+            dd = ppd / profundidad
             p3d.proy = (p3d.x * dd, -p3d.y * dd)
 
+    def proyectar(self, ppd: float, dist: float = 0.0) -> None:
+        for p3d in self.puntos3dT:
+            self._proyectarPunto(p3d, ppd, dist)
+
     def proyectarSiVisible(self, ppd: float, dist: float = 0.0) -> None:
-        L = iter([p for p in self.puntos3dT if p.visible])
-        for p3d in L:
-            dd = ppd / (p3d.z + dist)
-            p3d.proy = (p3d.x * dd, -p3d.y * dd)
+        for p3d in self.puntos3dT:
+            if p3d.visible:
+                self._proyectarPunto(p3d, ppd, dist)
+        # una cara con algún punto sin proyectar no puede ocultar a otras líneas
+        for cc in self.carasP:
+            if cc.visible and any(self.puntos3dT[k].detras for k in cc.lInd):
+                cc.visible = 0
 
     def averiguarCarasVisibles(self, verb: int = 0) -> None:
         aux = self.puntos3dT
@@ -460,18 +444,10 @@ class Objeto3D:
             c = cc.lInd
             p = aux[c[1]]
             v1 = aux[c[0]] - p  # de 1 a 0
-            # normaliza v1
-            longx = sqrt(v1.x * v1.x + v1.y * v1.y + v1.z * v1.z)
-            v1.x /= longx;
-            v1.y /= longx;
-            v1.z /= longx
-
             v2 = aux[c[2]] - p  # de 1 a 2
-            # normaliza v2
-            longx = sqrt(v2.x * v2.x + v2.y * v2.y + v2.z * v2.z)
-            v2.x /= longx;
-            v2.y /= longx;
-            v2.z /= longx
+            if not (v1.normaliza() and v2.normaliza()):  # cara degenerada (puntos coincidentes)
+                cc.visible = 0
+                continue
 
             if (v1 ** v2) * p > 0:  # cara invisible
                 cc.visible = 0
@@ -490,6 +466,7 @@ class Punto3D:
     fz: Callable[[float], float] | None
     proy: tuple[float, float]
     visible: int
+    detras: bool
 
     @overload
     def __init__(self, x: Callable[[float], float], y: Callable[[float], float],
@@ -510,8 +487,9 @@ class Punto3D:
         self.fz = None
         self.proy: tuple[float, float] = (0.0, 0.0)
         self.visible: int = 0
-        if isinstance(x, types.FunctionType):
-            assert isinstance(y, types.FunctionType) and isinstance(z, types.FunctionType)
+        self.detras: bool = False  # no proyectable: en el plano del observador o detrás
+        if callable(x):
+            assert callable(y) and callable(z)
             self.fx = x
             self.fy = y
             self.fz = z
@@ -541,6 +519,16 @@ class Punto3D:
         z = self.x * otro.y - self.y * otro.x
         return Punto3D(x, y, z)
 
+    def normaliza(self) -> bool:
+        """Normaliza el vector. Devuelve False (sin modificarlo) si su longitud es 0."""
+        longx = sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
+        if longx < epsilon:
+            return False
+        self.x /= longx
+        self.y /= longx
+        self.z /= longx
+        return True
+
     def posParametrica(self, t: float) -> None:
         fx = self.fx
         fy = self.fy
@@ -564,7 +552,7 @@ class Matriz3D:
     mat: list[list[float]]
 
     def __init__(self, ini: list[list[float]] | None = None) -> None:
-        if ini == None:
+        if ini is None:
             self.mat = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]
         else:
             self.mat = copy.deepcopy(ini)
@@ -669,7 +657,6 @@ class Matriz3D:
 
     def __add__(self, otro: Matriz3D) -> Matriz3D:
         mat = Matriz3D()
-        print(type(otro))
         for i in [0, 1, 2, 3]:
             for j in [0, 1, 2, 3]:
                 mat.mat[i][j] = self.mat[i][j] + otro.mat[i][j]

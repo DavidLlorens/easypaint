@@ -38,8 +38,8 @@ class Demo5(EasyPaint):
         self.o_ids.append(self.dibuja_circulo_azar())
         if self.t_id:
             self.tag_raise(self.t_id)
+        self.after(10, self.animation)
         self.update()
-        self.after(0, self.animation)
 
     def main(self) -> None:
         self.easypaint_configure(title='Demo 5 - Random Circles',
